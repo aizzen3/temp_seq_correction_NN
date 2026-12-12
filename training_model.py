@@ -1,698 +1,430 @@
-"""
-Training-only script for the SATIS Conv1D-BiLSTM model.
+"""Train SATIS temperature estimators on complete simulated traces.
 
-Run this file once. It performs the Huber-loss hyperparameter search, trains
-the selected final model, and saves everything needed by a separate test
-script. It deliberately makes no test predictions and creates no test plots.
+The shared trainer lives at the repository root. The default experiment maps each
+200-point sensor trace to 200 temperature estimates. To train a centered-window
+model that predicts one point at a time, change OUTPUT_MODE to "point" and set
+POINT_WINDOW to the desired input length (50 or 200, for example).
+
+All model seeds see the SAME training/validation traces. Only initialization
+and training order vary. The held-out test split is saved but never evaluated
+here. Validation plots are diagnostic, not final test results.
 """
+
+from __future__ import annotations
 
 import json
-import os
+from pathlib import Path
 
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import tensorflow as tf
-from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
-from tensorflow.keras.layers import (
-    Add,
-    Bidirectional,
-    Concatenate,
-    Conv1D,
-    Dense,
-    Dropout,
-    Input,
-    LayerNormalization,
-    LSTM,
-    Multiply,
-    Rescaling,
-    Softmax,
-)
-from tensorflow.keras.models import Model
+from tensorflow.keras import layers as L
 
 from sensor_simulator import generate_ml_dataset
 
 
-# -----------------------------------------------------------------------------
-# Settings
-# -----------------------------------------------------------------------------
-
-ARTIFACT_DIR = "satis_training_artifacts"
-MODEL_PATH = os.path.join(ARTIFACT_DIR, "best_satis_conv_bilstm_huber.keras")
-
+# ------------------------------- Configuration -------------------------------
+PROJECT_ROOT = Path(__file__).resolve().parent
+OUT = PROJECT_ROOT / "synthetic" / "artifacts"
+INPUT_COLUMNS = ("signal2_noisy", "signal3_noisy", "signal4_noisy")
 N_DATASETS = 1000
+N_POINTS = 200
 DATA_SEED = 42
-SPIKE_THRESHOLD = 5.0
+SPLIT_SEED = 42
+MODEL_SEEDS = (101, 202, 303, 404)
 
-BATCH_SIZE = 32
-SEARCH_EPOCHS = 80
-FINAL_EPOCHS = 200
+OUTPUT_MODE = "sequence"  # "sequence": 200 -> 200; "point": window -> 1
+POINT_WINDOW = 50        # Used only in point mode; set to 200 for 200 -> 1
+SPIKE_THRESHOLD = 5.0    # Same MAD-based filter as in the original script
 
-# These are the search settings from the supplied full script.
-CONV_FILTER_OPTIONS = [
-    (16,), (32,), (64,), (128,), (256,),
-    (16, 32), (32, 64), (64, 128), (128, 256),
-    (16, 32, 64), (32, 64, 128), (64, 128, 256),
-]
-KERNEL_OPTIONS = [3, 5, 7]
-DILATION_OPTIONS = [1, 2, 4]
-LSTM_UNITS_OPTIONS = [64, 128]
-DROPOUT_OPTIONS = [0.1]
-LEARNING_RATE_OPTIONS = [1e-3, 3e-3]
+MAX_EPOCHS = 200
+SEQUENCE_BATCH_SIZE = 32
+POINT_BATCH_SIZE = 128
+LEARNING_RATE = 1e-3
+LR_PATIENCE = 12
+STOP_PATIENCE = 35
+PATIENCE_MIN_DELTA = 1e-4  # Both callbacks monitor normalized validation MAE
 
-INITIAL_CONFIG = {
-    "conv_filters": (64, 128),
-    "kernel_size": 5,
-    "dilation_rate": 1,
-    "lstm_units": 64,
-    "dropout_rate": 0.1,
-    "learning_rate": 1e-3,
-}
+MODEL_CONFIG = dict(filters=256, kernel=3, dilation=4, lstm=128, dropout=0.1)
+HUBER_DELTA = 1.0         # Target is standardized using TRAINING statistics
+CHANGE_LOSS_WEIGHT = 0.0  # First run: Huber only. Later try e.g. 0.1 in sequence mode.
 
-SEARCH_SPACE = {
-    "conv_filters": CONV_FILTER_OPTIONS,
-    "kernel_size": KERNEL_OPTIONS,
-    "dilation_rate": DILATION_OPTIONS,
-    "lstm_units": LSTM_UNITS_OPTIONS,
-    "dropout_rate": DROPOUT_OPTIONS,
-    "learning_rate": LEARNING_RATE_OPTIONS,
-}
-
-MAX_COORDINATE_PASSES = 3
-MIN_SCORE_IMPROVEMENT = 1e-5
-SEARCH_SEEDS = [1, 2, 3]
-STD_WEIGHT = 1.0
-
-np.random.seed(DATA_SEED)
-tf.keras.utils.set_random_seed(DATA_SEED)
-
-try:
-    for gpu in tf.config.list_physical_devices("GPU"):
-        tf.config.experimental.set_memory_growth(gpu, True)
-except Exception:
-    pass
+# Feature order: 3 globally scaled readings, 3 changes from each sensor's first
+# valid reading, 3 observation masks, 3 one-step derivatives, 3 sensor anchors,
+# 3 anchor positions, and 1 absolute time coordinate.
+FEATURE_COUNT = 19
 
 
-# -----------------------------------------------------------------------------
-# Dataset preparation
-# -----------------------------------------------------------------------------
-
-def remove_sudden_spikes_as_missing(X_raw, threshold=5.0):
-    X_cleaned = X_raw.copy()
-
-    for channel in range(X_raw.shape[1]):
-        values = X_raw[:, channel]
-        differences = np.diff(values, prepend=values[0])
-        median = np.nanmedian(differences)
-        mad = np.nanmedian(np.abs(differences - median)) + 1e-8
-        robust_score = np.abs((differences - median) / mad)
-        X_cleaned[robust_score > threshold, channel] = np.nan
-
-    return X_cleaned
+# -------------------------------- Preprocessing ------------------------------
+def spikes_to_nan(trace: np.ndarray, threshold: float = SPIKE_THRESHOLD) -> np.ndarray:
+    """Keep the previous experiment's detector for an architecture comparison."""
+    d = np.diff(trace, axis=0, prepend=trace[:1])
+    med = np.nanmedian(d, axis=0)
+    mad = np.nanmedian(np.abs(d - med), axis=0)
+    mad = np.where(np.isfinite(mad) & (mad >= 1e-8), mad, 1e-8)
+    out = trace.copy()
+    out[np.abs((d - med) / mad) > threshold] = np.nan
+    return out
 
 
-def prepare_dataset():
-    print("\nGenerating dataset...")
-    _, _, _, dataframe = generate_ml_dataset(
-        n_datasets=N_DATASETS,
-        seed=DATA_SEED,
-    )
+def trace_features(trace: np.ndarray, sensor_mean: np.ndarray,
+                   sensor_std: np.ndarray) -> np.ndarray:
+    """Retain raw level AND position relative to an early observed reading.
 
-    input_columns = ["signal2_noisy", "signal3_noisy", "signal4_noisy"]
-    target_columns = ["global_temperature"]
-    dataset_ids = np.array(sorted(dataframe["dataset_id"].unique()))
+    Missing values are forward-filled for numerical input; masks tell the model
+    which readings were actually observed. No per-window centering is applied.
+    """
+    n_points = len(trace)
+    mask = np.isfinite(trace).astype(np.float32)
+    filled = pd.DataFrame(trace).ffill().fillna(pd.Series(sensor_mean)).to_numpy(np.float32)
 
-    X_sequences = []
-    Y_sequences = []
+    first_idx = np.argmax(mask.astype(bool), axis=0)
+    has_observation = mask.any(axis=0).astype(bool)
+    anchors = filled[first_idx, np.arange(3)]
+    anchors = np.where(has_observation, anchors, sensor_mean)
 
-    for dataset_id in dataset_ids:
-        sequence_df = dataframe[dataframe["dataset_id"] == dataset_id].sort_values("time")
-        X_raw = sequence_df[input_columns].values
-        X_cleaned = remove_sudden_spikes_as_missing(
-            X_raw,
-            threshold=SPIKE_THRESHOLD,
-        )
+    global_values = (filled - sensor_mean) / sensor_std
+    from_anchor = (filled - anchors) / sensor_std
+    derivatives = np.diff(filled, axis=0, prepend=filled[:1]) / sensor_std
+    anchor_values = np.broadcast_to((anchors - sensor_mean) / sensor_std, (n_points, 3))
+    anchor_positions = np.broadcast_to(first_idx / max(n_points - 1, 1), (n_points, 3))
+    absolute_time = np.linspace(0.0, 1.0, n_points, dtype=np.float32)[:, None]
 
-        observed_mask = (~np.isnan(X_cleaned)).astype(float)
-        column_means = np.nanmean(X_cleaned, axis=0)
-        column_means = np.where(np.isnan(column_means), 0.0, column_means)
-        X_filled = np.where(np.isnan(X_cleaned), column_means, X_cleaned)
-        X_derivatives = np.diff(X_filled, axis=0, prepend=X_filled[:1, :])
-        X_model = np.concatenate(
-            [X_filled, observed_mask, X_derivatives],
-            axis=1,
-        )
-
-        X_sequences.append(X_model)
-        Y_sequences.append(sequence_df[target_columns].values)
-
-    X = np.stack(X_sequences, axis=0)
-    Y = np.stack(Y_sequences, axis=0)
-    print("Raw X shape:", X.shape)
-    print("Raw Y shape:", Y.shape)
-
-    rng = np.random.default_rng(DATA_SEED)
-    shuffled_indices = rng.permutation(len(X))
-    X = X[shuffled_indices]
-    Y = Y[shuffled_indices]
-    dataset_ids = dataset_ids[shuffled_indices]
-
-    n_total = len(X)
-    n_train = int(0.70 * n_total)
-    n_validation = int(0.15 * n_total)
-    validation_end = n_train + n_validation
-
-    X_train_raw = X[:n_train]
-    Y_train_raw = Y[:n_train]
-    X_validation_raw = X[n_train:validation_end]
-    Y_validation_raw = Y[n_train:validation_end]
-    X_test_raw = X[validation_end:]
-    Y_test_raw = Y[validation_end:]
-
-    train_dataset_ids = dataset_ids[:n_train]
-    validation_dataset_ids = dataset_ids[n_train:validation_end]
-    test_dataset_ids = dataset_ids[validation_end:]
-
-    normalized_input_channels = np.array([0, 1, 2, 6, 7, 8], dtype=int)
-    X_mean = X_train_raw[:, :, normalized_input_channels].mean(
-        axis=(0, 1),
-        keepdims=True,
-    )
-    X_std = X_train_raw[:, :, normalized_input_channels].std(
-        axis=(0, 1),
-        keepdims=True,
-    ) + 1e-8
-
-    def normalize_X(X_raw_split):
-        X_normalized = X_raw_split.copy()
-        X_normalized[:, :, normalized_input_channels] = (
-            X_normalized[:, :, normalized_input_channels] - X_mean
-        ) / X_std
-        return X_normalized
-
-    X_train = normalize_X(X_train_raw)
-    X_validation = normalize_X(X_validation_raw)
-    X_test = normalize_X(X_test_raw)
-
-    Y_mean = Y_train_raw.mean(axis=(0, 1), keepdims=True)
-    Y_std = Y_train_raw.std(axis=(0, 1), keepdims=True) + 1e-8
-    Y_train = (Y_train_raw - Y_mean) / Y_std
-    Y_validation = (Y_validation_raw - Y_mean) / Y_std
-    Y_test = (Y_test_raw - Y_mean) / Y_std
-
-    print("\nNormalized shapes:")
-    print("X_train:", X_train.shape, "Y_train:", Y_train.shape)
-    print("X_validation:", X_validation.shape, "Y_validation:", Y_validation.shape)
-    print("X_test:", X_test.shape, "Y_test:", Y_test.shape)
-
-    return {
-        "X_train": X_train,
-        "Y_train": Y_train,
-        "X_validation": X_validation,
-        "Y_validation": Y_validation,
-        "X_test": X_test,
-        "Y_test": Y_test,
-        "Y_validation_raw": Y_validation_raw,
-        "Y_test_raw": Y_test_raw,
-        "X_mean": X_mean,
-        "X_std": X_std,
-        "Y_mean": Y_mean,
-        "Y_std": Y_std,
-        "normalized_input_channels": normalized_input_channels,
-        "train_dataset_ids": train_dataset_ids,
-        "validation_dataset_ids": validation_dataset_ids,
-        "test_dataset_ids": test_dataset_ids,
-        "input_columns": input_columns,
-        "target_columns": target_columns,
-    }
+    return np.concatenate((global_values, from_anchor, mask, derivatives,
+                           anchor_values, anchor_positions, absolute_time),
+                          axis=1).astype(np.float32)
 
 
-# -----------------------------------------------------------------------------
-# Model
-# -----------------------------------------------------------------------------
+def prepare_data():
+    # generate_ml_dataset also creates an imputed X that is intentionally unused;
+    # all features below are derived from the noisy columns of its DataFrame.
+    _, _, _, df = generate_ml_dataset(n_datasets=N_DATASETS, seed=DATA_SEED,
+                                      n_points=N_POINTS)
+    df = df.sort_values(["dataset_id", "time"])
+    ids = np.sort(df["dataset_id"].unique())
+    counts = df.groupby("dataset_id").size().to_numpy()
+    if len(ids) != N_DATASETS or not np.all(counts == N_POINTS):
+        raise ValueError("Expected N_DATASETS complete traces of N_POINTS each.")
 
-def build_satis_model(
-    input_shape,
-    conv_filters=(64, 128),
-    kernel_size=5,
-    dilation_rate=1,
-    lstm_units=64,
-    dropout_rate=0.1,
-    learning_rate=1e-3,
-):
-    inputs = Input(shape=input_shape)
-    sensor_values = inputs[:, :, :3]
-    sensor_masks = inputs[:, :, 3:6]
-    sensor_derivatives = inputs[:, :, 6:9]
+    x_raw = df[list(INPUT_COLUMNS)].to_numpy(np.float32).reshape(len(ids), N_POINTS, 3)
+    y_raw = df[["global_temperature"]].to_numpy(np.float32).reshape(len(ids), N_POINTS, 1)
+    times = df["time"].to_numpy(np.float32).reshape(len(ids), N_POINTS)
+    if not np.allclose(times, times[0]):
+        raise ValueError("The traces do not share a common time grid.")
 
-    attention_logits = Dense(3)(inputs)
+    x_clean = np.stack([spikes_to_nan(trace) for trace in x_raw])
+    order = np.random.default_rng(SPLIT_SEED).permutation(len(ids))
+    x_clean, y_raw, ids = x_clean[order], y_raw[order], ids[order]
+    n_train = int(0.70 * len(ids))
+    n_val = int(0.15 * len(ids))
+    slices = dict(train=slice(0, n_train),
+                  validation=slice(n_train, n_train + n_val),
+                  test=slice(n_train + n_val, None))
 
-    # Equivalent to (1 - mask) * -1e9, but safely serializable.
-    mask_penalty = Rescaling(scale=1e9, offset=-1e9)(sensor_masks)
-    attention_logits = Add()([attention_logits, mask_penalty])
-    attention_weights = Softmax(axis=-1, name="sensor_attention")(attention_logits)
-    weighted_sensors = Multiply()([sensor_values, attention_weights])
-    satis_features = Concatenate()(
-        [weighted_sensors, sensor_masks, sensor_derivatives]
-    )
+    # Every fitted statistic comes from the TRAINING traces only.
+    sensor_mean = np.nanmean(x_clean[slices["train"]], axis=(0, 1)).astype(np.float32)
+    sensor_std = np.nanstd(x_clean[slices["train"]], axis=(0, 1)).astype(np.float32)
+    if not np.all(np.isfinite(sensor_mean)) or np.any(sensor_std < 1e-8):
+        raise ValueError("A training sensor has no usable variation.")
+    sensor_std += 1e-8
+    y_mean = np.float32(y_raw[slices["train"]].mean())
+    y_std = np.float32(y_raw[slices["train"]].std() + 1e-8)
 
-    x = satis_features
-    for filters in conv_filters:
-        x = Conv1D(
-            filters=filters,
-            kernel_size=kernel_size,
-            padding="same",
-            dilation_rate=dilation_rate,
-            activation="relu",
-        )(x)
-        x = LayerNormalization()(x)
+    parts = {}
+    for name, sl in slices.items():
+        x = np.stack([trace_features(t, sensor_mean, sensor_std)
+                      for t in x_clean[sl]])
+        y_original = y_raw[sl]
+        parts[name] = dict(x=x, y=(y_original - y_mean) / y_std,
+                           y_raw=y_original, ids=ids[sl])
+        print(f"{name:>10}: X{x.shape}, Y{y_original.shape}")
 
-    x = Bidirectional(LSTM(lstm_units, return_sequences=True))(x)
-    x = Dropout(dropout_rate)(x)
-    x = Dense(64, activation="relu")(x)
-    outputs = Dense(1)(x)
+    stats = dict(sensor_mean=sensor_mean, sensor_std=sensor_std,
+                 y_mean=y_mean, y_std=y_std, time_grid=times[0],
+                 train_temperature_mean_by_time=y_raw[slices["train"]].mean(axis=0))
+    return parts, stats
 
-    model = Model(inputs, outputs)
-    model.compile(
-        optimizer=tf.keras.optimizers.Adam(learning_rate=learning_rate),
-        loss=tf.keras.losses.Huber(delta=1.0),
-        metrics=["mae"],
-    )
+
+# --------------------------- TensorFlow input pipelines ----------------------
+def make_dataset(part, mode: str, *, batch_size: int, training: bool = False,
+                 model_seed: int = 0):
+    x = part["x"]
+    y = part["y"]
+
+    if mode == "sequence":
+        ds = tf.data.Dataset.from_tensor_slices((x, y))
+        if training:
+            ds = ds.shuffle(len(x), seed=model_seed, reshuffle_each_iteration=True)
+    else:
+        # Construct only the requested window for each sample. Materializing
+        # 200 copies of a 200-point trace would use several GB of RAM.
+        trace_ids = np.repeat(np.arange(len(x), dtype=np.int32), N_POINTS)
+        targets = np.tile(np.arange(N_POINTS, dtype=np.int32), len(x))
+        if training:
+            order = np.random.default_rng(model_seed).permutation(len(targets))
+            trace_ids, targets = trace_ids[order], targets[order]
+
+        x_const = tf.convert_to_tensor(x)
+        y_const = tf.convert_to_tensor(y)
+        ds = tf.data.Dataset.from_tensor_slices((trace_ids, targets))
+        if training:
+            ds = ds.shuffle(min(len(targets), 10000), seed=model_seed,
+                            reshuffle_each_iteration=True)
+
+        def extract(trace_id, target):
+            start = tf.clip_by_value(target - POINT_WINDOW // 2, 0,
+                                     N_POINTS - POINT_WINDOW)
+            indices = tf.range(start, start + POINT_WINDOW)
+            window = tf.gather(tf.gather(x_const, trace_id), indices)
+            relative_target_time = (tf.cast(indices - target, tf.float32)
+                                    / tf.cast(POINT_WINDOW, tf.float32))[:, None]
+            window = tf.concat((window, relative_target_time), axis=-1)
+            label = tf.gather(tf.gather(y_const, trace_id), target)
+            return tf.ensure_shape(window, (POINT_WINDOW, FEATURE_COUNT + 1)), \
+                tf.ensure_shape(label, (1,))
+
+        ds = ds.map(extract, num_parallel_calls=tf.data.AUTOTUNE)
+
+    return ds.batch(batch_size).prefetch(tf.data.AUTOTUNE)
+
+
+# ---------------------------------- Model ------------------------------------
+@tf.keras.utils.register_keras_serializable(package="SATIS")
+class LevelAndChangeLoss(tf.keras.losses.Loss):
+    """Huber level error, with an OPTIONAL sequence-difference error."""
+
+    def __init__(self, delta=1.0, change_weight=0.0, **kwargs):
+        super().__init__(**kwargs)
+        self.delta = float(delta)
+        self.change_weight = float(change_weight)
+
+    def call(self, y_true, y_pred):
+        error = tf.abs(y_true - y_pred)
+        huber = tf.where(error <= self.delta, 0.5 * tf.square(error),
+                         self.delta * (error - 0.5 * self.delta))
+        per_trace = tf.reduce_mean(huber, axis=tuple(range(1, len(y_pred.shape))))
+        if self.change_weight:
+            true_change = y_true[:, 1:, :] - y_true[:, :-1, :]
+            pred_change = y_pred[:, 1:, :] - y_pred[:, :-1, :]
+            change_error = tf.reduce_mean(tf.abs(true_change - pred_change),
+                                          axis=(1, 2))
+            per_trace = per_trace + self.change_weight * change_error
+        return per_trace
+
+    def get_config(self):
+        return {**super().get_config(), "delta": self.delta,
+                "change_weight": self.change_weight}
+
+
+def build_model(mode: str):
+    length = N_POINTS if mode == "sequence" else POINT_WINDOW
+    input_channels = FEATURE_COUNT + int(mode == "point")
+    inp = L.Input((length, input_channels), name="sensor_features")
+    values = inp[:, :, 0:3]
+    from_anchor = inp[:, :, 3:6]
+    mask = inp[:, :, 6:9]
+    derivatives = inp[:, :, 9:12]
+
+    # The attention scores are independently learned by each model. A masked
+    # sensor receives almost no weight; its numeric features are gated as well.
+    penalty = L.Rescaling(scale=1e4, offset=-1e4)(mask)
+    logits = L.Add()([L.Dense(3, name="sensor_logits")(inp), penalty])
+    weights = L.Softmax(axis=-1, name="sensor_attention")(logits)
+    weighted_values = L.Multiply()([values, weights, mask])
+    weighted_anchor_diff = L.Multiply()([from_anchor, weights, mask])
+    weighted_derivatives = L.Multiply()([derivatives, weights, mask])
+    x = L.Concatenate()([weighted_values, weighted_anchor_diff,
+                         weighted_derivatives, mask, inp[:, :, 12:]])
+
+    x = L.Conv1D(MODEL_CONFIG["filters"], MODEL_CONFIG["kernel"],
+                 dilation_rate=MODEL_CONFIG["dilation"], padding="same",
+                 activation="relu", name="conv1d")(x)
+    x = L.LayerNormalization(name="conv_norm")(x)
+    x = L.Bidirectional(L.LSTM(MODEL_CONFIG["lstm"],
+                              return_sequences=(mode == "sequence")),
+                        name="bidirectional_lstm")(x)
+    x = L.Dropout(MODEL_CONFIG["dropout"])(x)
+    x = L.Dense(64, activation="relu", name="dense_features")(x)
+    out = L.Dense(1, name="normalized_temperature")(x)
+    model = tf.keras.Model(inp, out, name=f"satis_{mode}")
+    model.compile(optimizer=tf.keras.optimizers.Adam(LEARNING_RATE),
+                  loss=LevelAndChangeLoss(delta=HUBER_DELTA,
+                                          change_weight=CHANGE_LOSS_WEIGHT),
+                  metrics=[tf.keras.metrics.MeanAbsoluteError(name="mae")])
     return model
 
 
-# -----------------------------------------------------------------------------
-# Coordinate-descent search using Huber loss
-# -----------------------------------------------------------------------------
+class LearningRateRecorder(tf.keras.callbacks.Callback):
+    def __init__(self):
+        super().__init__()
+        self.rates = []
 
-def train_search_model(data, config, seed):
-    tf.keras.backend.clear_session()
-    tf.keras.utils.set_random_seed(seed)
-
-    model = build_satis_model(
-        input_shape=(data["X_train"].shape[1], data["X_train"].shape[2]),
-        conv_filters=config["conv_filters"],
-        kernel_size=config["kernel_size"],
-        dilation_rate=config["dilation_rate"],
-        lstm_units=config["lstm_units"],
-        dropout_rate=config["dropout_rate"],
-        learning_rate=config["learning_rate"],
-    )
-
-    callbacks = [
-        EarlyStopping(
-            monitor="val_loss",
-            patience=12,
-            min_delta=0.0005,
-            restore_best_weights=True,
-        ),
-        ReduceLROnPlateau(
-            monitor="val_loss",
-            factor=0.5,
-            patience=6,
-            min_lr=1e-6,
-            verbose=0,
-        ),
-    ]
-
-    history = model.fit(
-        data["X_train"],
-        data["Y_train"],
-        validation_data=(data["X_validation"], data["Y_validation"]),
-        epochs=SEARCH_EPOCHS,
-        batch_size=BATCH_SIZE,
-        callbacks=callbacks,
-        verbose=0,
-    )
-
-    return {
-        "best_val_loss": float(np.min(history.history["val_loss"])),
-        "best_val_mae": float(np.min(history.history["val_mae"])),
-        "n_params": model.count_params(),
-        "val_loss_curve": [float(value) for value in history.history["val_loss"]],
-    }
+    def on_epoch_end(self, epoch, logs=None):
+        self.rates.append(float(tf.keras.backend.get_value(
+            self.model.optimizer.learning_rate)))
 
 
-def config_key(config):
-    return (
-        tuple(config["conv_filters"]),
-        int(config["kernel_size"]),
-        int(config["dilation_rate"]),
-        int(config["lstm_units"]),
-        float(config["dropout_rate"]),
-        float(config["learning_rate"]),
-    )
+# --------------------------- Compare on validation ---------------------------
+def predict_traces(model, validation_ds, n_traces: int, y_mean: float,
+                   y_std: float) -> np.ndarray:
+    normalized = model.predict(validation_ds, verbose=0)
+    if OUTPUT_MODE == "point":
+        normalized = normalized.reshape(n_traces, N_POINTS, 1)
+    return (normalized[:, :, 0] * y_std + y_mean).astype(np.float32)
 
 
-def evaluate_config(data, config, cache, curves_cache, pass_number, search_parameter):
-    key = config_key(config)
-    if key in cache:
-        cached_result = cache[key].copy()
-        cached_result.update(
-            {
-                "pass_number": pass_number,
-                "search_parameter": search_parameter,
-                "from_cache": True,
-            }
-        )
-        print("Using cached result:", config)
-        return cached_result
-
-    print("Testing:", config)
-    val_losses = []
-    val_maes = []
-    seed_curves = []
-    parameter_count = None
-
-    for seed in SEARCH_SEEDS:
-        seed_result = train_search_model(data=data, config=config, seed=seed)
-        val_losses.append(seed_result["best_val_loss"])
-        val_maes.append(seed_result["best_val_mae"])
-        parameter_count = seed_result["n_params"]
-        seed_curves.append((seed, seed_result["val_loss_curve"]))
-        print(
-            f"  Seed {seed}: val_loss={seed_result['best_val_loss']:.6f}, "
-            f"val_mae={seed_result['best_val_mae']:.6f}"
-        )
-
-    curves_cache[key] = {
-        "config": config.copy(),
-        "seed_curves": seed_curves,
-    }
-
-    result = {
-        "conv_filters": tuple(config["conv_filters"]),
-        "num_conv_layers": len(config["conv_filters"]),
-        "kernel_size": int(config["kernel_size"]),
-        "dilation_rate": int(config["dilation_rate"]),
-        "lstm_units": int(config["lstm_units"]),
-        "dropout_rate": float(config["dropout_rate"]),
-        "learning_rate": float(config["learning_rate"]),
-        "mean_val_loss": float(np.mean(val_losses)),
-        "std_val_loss": float(np.std(val_losses)),
-        "mean_val_mae": float(np.mean(val_maes)),
-        "std_val_mae": float(np.std(val_maes)),
-        "n_params": parameter_count,
-        "pass_number": pass_number,
-        "search_parameter": search_parameter,
-        "from_cache": False,
-    }
-    result["stability_score"] = result["mean_val_loss"] + STD_WEIGHT * result["std_val_loss"]
-    cache[key] = result.copy()
-    return result
+def mae(y_true, y_pred):
+    return float(np.mean(np.abs(y_true - y_pred)))
 
 
-def save_search_progress(all_results, trajectory, current_config):
-    pd.DataFrame(all_results).to_csv(
-        os.path.join(ARTIFACT_DIR, "coordinate_search_all_trials.csv"),
-        index=False,
-    )
-    pd.DataFrame(trajectory).to_csv(
-        os.path.join(ARTIFACT_DIR, "coordinate_search_trajectory.csv"),
-        index=False,
-    )
-    pd.DataFrame(
-        [{**current_config, "num_conv_layers": len(current_config["conv_filters"])}]
-    ).to_csv(
-        os.path.join(ARTIFACT_DIR, "coordinate_search_current_best.csv"),
-        index=False,
-    )
+def save_validation_plots(y_true, predictions, baseline, selected, time_grid):
+    plots = OUT / "validation_plots"
+    plots.mkdir(exist_ok=True)
+    residuals = predictions[selected] - y_true
 
+    fig, ax = plt.subplots(figsize=(10, 5))
+    ax.plot(time_grid, np.abs(y_true - baseline).mean(axis=0), label="Train-mean baseline")
+    for name, pred in predictions.items():
+        ax.plot(time_grid, np.abs(y_true - pred).mean(axis=0),
+                label=name, alpha=0.85, lw=1.6)
+    ax.set(xlabel="Simulator time", ylabel="Validation MAE",
+           title="Pointwise error on held-out validation traces")
+    ax.grid(alpha=0.2)
+    ax.legend(ncol=2)
+    fig.tight_layout()
+    fig.savefig(plots / "pointwise_validation_mae.png", dpi=200)
+    plt.close(fig)
 
-def save_search_curves(curves_cache):
-    rows = []
-    for config_number, entry in enumerate(curves_cache.values()):
-        config = entry["config"]
-        for seed, curve in entry["seed_curves"]:
-            for epoch, val_loss in enumerate(curve, start=1):
-                rows.append(
-                    {
-                        "config_number": config_number,
-                        "conv_filters": str(tuple(config["conv_filters"])),
-                        "kernel_size": config["kernel_size"],
-                        "dilation_rate": config["dilation_rate"],
-                        "lstm_units": config["lstm_units"],
-                        "dropout_rate": config["dropout_rate"],
-                        "learning_rate": config["learning_rate"],
-                        "seed": seed,
-                        "epoch": epoch,
-                        "val_loss": val_loss,
-                    }
-                )
+    mean = residuals.mean(axis=0)
+    std = residuals.std(axis=0, ddof=1)
+    fig, ax = plt.subplots(figsize=(10, 5))
+    ax.fill_between(time_grid, mean - std, mean + std, alpha=0.18,
+                    label="±1 std across traces")
+    ax.plot(time_grid, mean, label="Mean predicted − true")
+    ax.axhline(0, color="black", ls="--", lw=1)
+    ax.set(xlabel="Simulator time", ylabel="Temperature residual",
+           title=f"Validation residuals: {selected}")
+    ax.grid(alpha=0.2)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(plots / "selected_mean_residual.png", dpi=200)
+    plt.close(fig)
 
-    pd.DataFrame(rows).to_csv(
-        os.path.join(ARTIFACT_DIR, "search_validation_loss_curves.csv"),
-        index=False,
-    )
-
-
-def run_hyperparameter_search(data):
-    current_config = INITIAL_CONFIG.copy()
-    cache = {}
-    curves_cache = {}
-    all_results = []
-    trajectory = []
-
-    initial_result = evaluate_config(
-        data,
-        current_config,
-        cache,
-        curves_cache,
-        pass_number=0,
-        search_parameter="initial_config",
-    )
-    all_results.append(initial_result)
-    current_score = initial_result["stability_score"]
-    trajectory.append(
-        {
-            "step": 0,
-            "pass_number": 0,
-            "search_parameter": "initial_config",
-            "selected_value": str(current_config),
-            "stability_score": current_score,
-            **current_config,
-        }
-    )
-
-    step = 0
-    for pass_number in range(1, MAX_COORDINATE_PASSES + 1):
-        print("\n" + "=" * 70)
-        print(f"COORDINATE-DESCENT PASS {pass_number}/{MAX_COORDINATE_PASSES}")
-        print("=" * 70)
-        pass_start_score = current_score
-
-        for parameter, candidate_values in SEARCH_SPACE.items():
-            print(f"\nOptimizing only: {parameter}")
-            print("Current configuration:", current_config)
-            coordinate_results = []
-
-            for candidate_value in candidate_values:
-                candidate_config = current_config.copy()
-                candidate_config[parameter] = candidate_value
-                result = evaluate_config(
-                    data,
-                    candidate_config,
-                    cache,
-                    curves_cache,
-                    pass_number,
-                    parameter,
-                )
-                all_results.append(result)
-                coordinate_results.append((result, candidate_config))
-
-            best_result, best_candidate = min(
-                coordinate_results,
-                key=lambda item: (
-                    item[0]["stability_score"],
-                    item[0]["mean_val_loss"],
-                    item[0]["std_val_loss"],
-                ),
-            )
-
-            previous_value = current_config[parameter]
-            previous_score = current_score
-            candidate_score = best_result["stability_score"]
-
-            if candidate_score < current_score - MIN_SCORE_IMPROVEMENT:
-                current_config = best_candidate.copy()
-                current_score = candidate_score
-                decision = "updated"
-            else:
-                decision = "kept_previous"
-
-            step += 1
-            trajectory.append(
-                {
-                    "step": step,
-                    "pass_number": pass_number,
-                    "search_parameter": parameter,
-                    "previous_value": str(previous_value),
-                    "selected_value": str(current_config[parameter]),
-                    "previous_score": previous_score,
-                    "stability_score": current_score,
-                    "decision": decision,
-                    **current_config,
-                }
-            )
-            print(f"Decision: {decision}; current score: {current_score:.6f}")
-            save_search_progress(all_results, trajectory, current_config)
-
-        pass_improvement = pass_start_score - current_score
-        print(f"Pass improvement: {pass_improvement:.8f}")
-        if pass_improvement < MIN_SCORE_IMPROVEMENT:
-            print("No meaningful improvement in this pass. Stopping early.")
-            break
-
-    search_results = pd.DataFrame(list(cache.values())).sort_values(
-        by=["stability_score", "mean_val_loss", "std_val_loss"]
-    ).reset_index(drop=True)
-    search_results.to_csv(
-        os.path.join(ARTIFACT_DIR, "hyperparameter_search_results.csv"),
-        index=False,
-    )
-    save_search_progress(all_results, trajectory, current_config)
-    save_search_curves(curves_cache)
-
-    print("\nSelected configuration:")
-    print(current_config)
-    print(f"Selected stability score: {current_score:.6f}")
-    return current_config
-
-
-# -----------------------------------------------------------------------------
-# Final training and artifact saving
-# -----------------------------------------------------------------------------
-
-def train_final_model(data, best_config):
-    tf.keras.backend.clear_session()
-    tf.keras.utils.set_random_seed(DATA_SEED)
-
-    model = build_satis_model(
-        input_shape=(data["X_train"].shape[1], data["X_train"].shape[2]),
-        conv_filters=tuple(best_config["conv_filters"]),
-        kernel_size=int(best_config["kernel_size"]),
-        dilation_rate=int(best_config["dilation_rate"]),
-        lstm_units=int(best_config["lstm_units"]),
-        dropout_rate=float(best_config["dropout_rate"]),
-        learning_rate=float(best_config["learning_rate"]),
-    )
-
-    callbacks = [
-        EarlyStopping(
-            monitor="val_loss",
-            patience=20,
-            min_delta=0.0005,
-            restore_best_weights=True,
-        ),
-        ReduceLROnPlateau(
-            monitor="val_loss",
-            factor=0.5,
-            patience=8,
-            min_lr=1e-6,
-            verbose=1,
-        ),
-    ]
-
-    history = model.fit(
-        data["X_train"],
-        data["Y_train"],
-        validation_data=(data["X_validation"], data["Y_validation"]),
-        epochs=FINAL_EPOCHS,
-        batch_size=BATCH_SIZE,
-        callbacks=callbacks,
-        verbose=1,
-    )
-
-    return model, history
-
-
-def json_ready_config(config):
-    return {
-        "conv_filters": list(config["conv_filters"]),
-        "kernel_size": int(config["kernel_size"]),
-        "dilation_rate": int(config["dilation_rate"]),
-        "lstm_units": int(config["lstm_units"]),
-        "dropout_rate": float(config["dropout_rate"]),
-        "learning_rate": float(config["learning_rate"]),
-        "loss": "huber",
-        "huber_delta": 1.0,
-    }
-
-
-def save_training_artifacts(data, model, history, best_config):
-    model.save(MODEL_PATH)
-
-    pd.DataFrame(history.history).to_csv(
-        os.path.join(ARTIFACT_DIR, "final_training_history.csv"),
-        index_label="epoch_zero_based",
-    )
-
-    with open(os.path.join(ARTIFACT_DIR, "best_config.json"), "w") as file:
-        json.dump(json_ready_config(best_config), file, indent=2)
-
-    np.savez_compressed(
-        os.path.join(ARTIFACT_DIR, "preprocessing_parameters.npz"),
-        X_mean=data["X_mean"],
-        X_std=data["X_std"],
-        Y_mean=data["Y_mean"],
-        Y_std=data["Y_std"],
-        normalized_input_channels=data["normalized_input_channels"],
-    )
-
-    np.savez_compressed(
-        os.path.join(ARTIFACT_DIR, "validation_data.npz"),
-        X_validation=data["X_validation"],
-        Y_validation_normalized=data["Y_validation"],
-        Y_validation_raw=data["Y_validation_raw"],
-        validation_dataset_ids=data["validation_dataset_ids"],
-    )
-
-    # Saved but never predicted here. The future test script will load this.
-    np.savez_compressed(
-        os.path.join(ARTIFACT_DIR, "test_data.npz"),
-        X_test=data["X_test"],
-        Y_test_normalized=data["Y_test"],
-        Y_test_raw=data["Y_test_raw"],
-        test_dataset_ids=data["test_dataset_ids"],
-    )
-
-    manifest = {
-        "model_path": MODEL_PATH,
-        "training_loss": "Huber(delta=1.0)",
-        "data_seed": DATA_SEED,
-        "search_seeds": SEARCH_SEEDS,
-        "n_datasets": N_DATASETS,
-        "train_shape": list(data["X_train"].shape),
-        "validation_shape": list(data["X_validation"].shape),
-        "test_shape": list(data["X_test"].shape),
-        "input_columns": data["input_columns"],
-        "target_columns": data["target_columns"],
-        "test_set_used_for_training_or_selection": False,
-    }
-    with open(os.path.join(ARTIFACT_DIR, "training_manifest.json"), "w") as file:
-        json.dump(manifest, file, indent=2)
+    rows = np.random.default_rng(2026).choice(len(y_true),
+                                              size=min(4, len(y_true)),
+                                              replace=False)
+    fig, axes = plt.subplots(2, 2, figsize=(12, 8))
+    for ax, row in zip(axes.flat, rows):
+        ax.plot(time_grid, y_true[row], color="black", label="True")
+        ax.plot(time_grid, predictions[selected][row], color="tab:red",
+                label="Predicted")
+        ax.set(title=f"Validation trace {row}", xlabel="Simulator time",
+               ylabel="Temperature")
+        ax.grid(alpha=0.2)
+    axes.flat[0].legend()
+    fig.tight_layout()
+    fig.savefig(plots / "selected_example_traces.png", dpi=200)
+    plt.close(fig)
 
 
 def main():
-    os.makedirs(ARTIFACT_DIR, exist_ok=True)
-    data = prepare_dataset()
-    best_config = run_hyperparameter_search(data)
+    if OUTPUT_MODE not in ("sequence", "point"):
+        raise ValueError("OUTPUT_MODE must be 'sequence' or 'point'.")
+    if not 1 <= POINT_WINDOW <= N_POINTS:
+        raise ValueError("POINT_WINDOW must be between 1 and N_POINTS.")
+    if CHANGE_LOSS_WEIGHT < 0 or (OUTPUT_MODE == "point" and CHANGE_LOSS_WEIGHT):
+        raise ValueError("Change loss is nonnegative and only works in sequence mode.")
+    if not MODEL_SEEDS or len(set(MODEL_SEEDS)) != len(MODEL_SEEDS):
+        raise ValueError("Specify at least one distinct model seed.")
+    OUT.mkdir(parents=True, exist_ok=True)
+    parts, stats = prepare_data()
+    np.savez_compressed(OUT / "preprocessing_parameters.npz", **stats)
+    np.savez_compressed(OUT / "heldout_test_data.npz", **parts["test"])
 
-    print("\n" + "=" * 70)
-    print("FINAL HUBER MODEL TRAINING")
-    print("=" * 70)
-    print("Configuration:", best_config)
+    y_val = parts["validation"]["y_raw"][:, :, 0]
+    baseline = np.broadcast_to(stats["train_temperature_mean_by_time"][:, 0],
+                               y_val.shape)
+    predictions = {}
+    individual_scores = {}
+    batch_size = (SEQUENCE_BATCH_SIZE if OUTPUT_MODE == "sequence"
+                  else POINT_BATCH_SIZE)
+    val_ds = make_dataset(parts["validation"], OUTPUT_MODE,
+                          batch_size=batch_size)
 
-    final_model, final_history = train_final_model(data, best_config)
-    save_training_artifacts(
-        data=data,
-        model=final_model,
-        history=final_history,
-        best_config=best_config,
-    )
+    for seed in MODEL_SEEDS:
+        tf.keras.backend.clear_session()
+        tf.keras.utils.set_random_seed(seed)
+        train_ds = make_dataset(parts["train"], OUTPUT_MODE,
+                                batch_size=batch_size, training=True,
+                                model_seed=seed)
+        model = build_model(OUTPUT_MODE)
+        recorder = LearningRateRecorder()
+        history = model.fit(
+            train_ds, validation_data=val_ds, epochs=MAX_EPOCHS, verbose=2,
+            callbacks=[
+                tf.keras.callbacks.ReduceLROnPlateau(
+                    monitor="val_mae", mode="min", factor=0.5,
+                    patience=LR_PATIENCE, min_delta=PATIENCE_MIN_DELTA,
+                    min_lr=1e-6, verbose=1),
+                tf.keras.callbacks.EarlyStopping(
+                    monitor="val_mae", mode="min", patience=STOP_PATIENCE,
+                    min_delta=PATIENCE_MIN_DELTA, restore_best_weights=True,
+                    verbose=1),
+                recorder,
+            ],
+        )
+        model.save(OUT / f"model_seed_{seed}.keras")
+        log = pd.DataFrame(history.history)
+        log["learning_rate_recorded"] = recorder.rates
+        log.to_csv(OUT / f"history_seed_{seed}.csv", index_label="epoch")
 
-    print("\nTraining finished. No test predictions were made.")
-    print("Saved training artifacts in:", ARTIFACT_DIR)
-    print("Saved model:", MODEL_PATH)
+        pred = predict_traces(model, val_ds, len(y_val),
+                              float(stats["y_mean"]), float(stats["y_std"]))
+        predictions[f"seed_{seed}"] = pred
+        individual_scores[f"seed_{seed}"] = mae(y_val, pred)
+        print(f"Seed {seed}: validation MAE = {individual_scores[f'seed_{seed}']:.6f}")
+        del model, train_ds
+
+    ensemble = np.mean(np.stack(list(predictions.values()), axis=0),
+                       axis=0).astype(np.float32)
+    predictions["ensemble"] = ensemble
+    ensemble_score = mae(y_val, ensemble)
+    best_single = min(individual_scores, key=individual_scores.get)
+    selected = ("ensemble" if ensemble_score <= individual_scores[best_single]
+                else best_single)
+    scores = {"train_mean_baseline": mae(y_val, baseline),
+              **individual_scores, "ensemble": ensemble_score}
+
+    np.savez_compressed(OUT / "validation_predictions.npz",
+                        y_true=y_val, baseline=baseline,
+                        ids=parts["validation"]["ids"], time=stats["time_grid"],
+                        **predictions)
+    save_validation_plots(y_val, predictions, baseline, selected,
+                          stats["time_grid"])
+    config = dict(n_datasets=N_DATASETS, n_points=N_POINTS, data_seed=DATA_SEED,
+                  split_seed=SPLIT_SEED, model_seeds=list(MODEL_SEEDS),
+                  output_mode=OUTPUT_MODE, point_window=POINT_WINDOW,
+                  spike_threshold=SPIKE_THRESHOLD, max_epochs=MAX_EPOCHS,
+                  batch_size=batch_size, lr_patience=LR_PATIENCE,
+                  stop_patience=STOP_PATIENCE, patience_min_delta=PATIENCE_MIN_DELTA,
+                  learning_rate=LEARNING_RATE, huber_delta=HUBER_DELTA,
+                  change_loss_weight=CHANGE_LOSS_WEIGHT, model=MODEL_CONFIG,
+                  feature_count=FEATURE_COUNT,
+                  feature_order=["scaled_values_3", "from_first_valid_3",
+                                 "observed_masks_3", "derivatives_3",
+                                 "first_valid_values_3", "first_valid_positions_3",
+                                 "absolute_time_1", "point_relative_target_1_if_point"],
+                  validation_mae=scores, selected_on_validation=selected,
+                  test_predictions_made=False)
+    with (OUT / "run_summary.json").open("w") as f:
+        json.dump(config, f, indent=2)
+    print("Validation MAE:", scores)
+    print("Selected on validation:", selected)
+    print("Test predictions were not made. Saved artifacts to:", OUT)
 
 
 if __name__ == "__main__":

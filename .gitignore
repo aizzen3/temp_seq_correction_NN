@@ -8,3 +8,11 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Large local datasets and generated experiment outputs
+real/input/*.npy
+real/predictions/
+real/qc_*.log
+synthetic/artifacts/
+synthetic/evaluation/
+synthetic/sensor_data.csv

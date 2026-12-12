@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH -p fat                # high-RAM nodes
 #SBATCH --job-name=qc_run
-#SBATCH --output=qc_%j.log    # log file (%j = job id)
+#SBATCH --output=real/qc_%j.log    # log file (%j = job id)
 #SBATCH --time=3-00:00:00       # max runtime
 #SBATCH --mem=512G            # request RAM
 #SBATCH --cpus-per-task=8  
@@ -22,5 +22,4 @@ which python
 python --version
 
 
-python testing_model.py
-
+python real/test_real.py
